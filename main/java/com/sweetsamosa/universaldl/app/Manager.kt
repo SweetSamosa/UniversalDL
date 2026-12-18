@@ -12,8 +12,29 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+
+data class SearchResult(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val thumbnail: String,
+    val url: String,
+    val source: String
+)
+
+data class SearchState(
+    val query: String = "",
+    val busy: Boolean = false,
+    val results: List<SearchResult> = emptyList(),
+    val error: String = ""
+)
 
 data class ClipState(
     val url: String = "",
@@ -32,6 +53,12 @@ data class ClipState(
     val videoFormat: String = "mp4"
 )
 
+data class UpdateInfo(
+    val version: String,
+    val url: String,
+    val releaseNotes: String
+)
+
 data class UiState(
     val url: String = "",
     val info: MediaInfo? = null,
@@ -42,7 +69,8 @@ data class UiState(
     val ready: Boolean = false,
     val hasCookies: Boolean = false,
     val downloads: List<DownloadedItem> = emptyList(),
-    val currentTab: Int = 0, // 0 = Home, 1 = Clip Cutter, 2 = Downloads, 3 = Settings
+    val currentTab: Int = 0, // 0 = Home, 1 = Search, 2 = Clip Cutter, 3 = Downloads, 4 = Settings
+    val searchState: SearchState = SearchState(),
     val clipState: ClipState = ClipState(),
     val downloadCompletedEvent: Long = 0L,
     val engineStatus: String = "",
@@ -50,7 +78,9 @@ data class UiState(
     val gdlVersion: String = "",
     val isDownloadedForCurrentOpts: Boolean = false,
     val hasNewDownloads: Boolean = false,
-    val isAmoledLyrics: Boolean = false
+    val isAmoledLyrics: Boolean = false,
+    val updateInfo: UpdateInfo? = null,
+    val showUpdateDialog: Boolean = false
 )
 
 /** Process-wide owner of all work, so downloads outlive the Activity (the foreground service keeps the process alive). */
@@ -102,6 +132,8 @@ object Manager {
                 isAmoledLyrics = savedAmoled
             )
         }
+        
+        checkAppUpdate(a)
 
         scope.launch {
             try {
@@ -387,5 +419,188 @@ object Manager {
     fun clearCookies(ctx: Context) {
         cookieFile(ctx).delete()
         edit { copy(hasCookies = false, status = "Cookies removed") }
+    }
+
+    fun setSearchQuery(q: String) {
+        edit { copy(searchState = searchState.copy(query = q)) }
+    }
+
+    fun performSearch() {
+        val q = ui.value.searchState.query.trim()
+        if (q.isBlank() || ui.value.searchState.busy) return
+        
+        edit { copy(searchState = searchState.copy(busy = true, error = "", results = emptyList())) }
+        
+        scope.launch(Dispatchers.IO) {
+            try {
+                val saavnDeferred = async { runCatching { fetchSaavn(q) }.getOrDefault(emptyList()) }
+                val ytDeferred = async { runCatching { fetchYtMusic(q) }.getOrDefault(emptyList()) }
+                
+                val saavn = saavnDeferred.await()
+                val yt = ytDeferred.await()
+                
+                val combined = mutableListOf<SearchResult>()
+                val maxLen = maxOf(saavn.size, yt.size)
+                for (i in 0 until maxLen) {
+                    if (i < saavn.size) combined.add(saavn[i])
+                    if (i < yt.size) combined.add(yt[i])
+                }
+                
+                if (combined.isEmpty()) {
+                    edit { copy(searchState = searchState.copy(busy = false, error = "No results found.")) }
+                } else {
+                    edit { copy(searchState = searchState.copy(busy = false, results = combined)) }
+                }
+            } catch (e: Exception) {
+                edit { copy(searchState = searchState.copy(busy = false, error = "Search failed: ${e.message ?: "Unknown"}")) }
+            }
+        }
+    }
+
+    private fun fetchSaavn(query: String): List<SearchResult> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val url = "https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=$encoded&n=20&p=1"
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            setRequestProperty("User-Agent", "Mozilla/5.0")
+            connectTimeout = 10000
+            readTimeout = 10000
+        }
+        val jsonStr = conn.inputStream.bufferedReader().use { it.readText() }
+        val obj = JSONObject(jsonStr)
+        val results = obj.optJSONArray("results") ?: return emptyList()
+        
+        val list = mutableListOf<SearchResult>()
+        for (i in 0 until results.length()) {
+            val item = results.optJSONObject(i) ?: continue
+            val id = item.optString("id")
+            val title = unescapeHtml(item.optString("title"))
+            val subtitle = unescapeHtml(item.optString("subtitle"))
+            val image = item.optString("image").replace("150x150", "500x500")
+            val permaUrl = item.optString("perma_url")
+            if (permaUrl.isNotBlank()) {
+                list.add(SearchResult(id, title, subtitle, image, permaUrl, "JioSaavn"))
+            }
+        }
+        return list
+    }
+
+    private fun fetchYtMusic(query: String): List<SearchResult> {
+        val list = mutableListOf<SearchResult>()
+        runCatching {
+            val py = com.chaquo.python.Python.getInstance()
+            val module = py.getModule("ytmusic")
+            val jsonStr = module.callAttr("search", query).toString()
+            
+            val arr = org.json.JSONArray(jsonStr)
+            for (i in 0 until arr.length()) {
+                val item = arr.getJSONObject(i)
+                val id = item.optString("id")
+                val title = item.optString("title")
+                val subtitle = item.optString("subtitle")
+                val thumb = item.optString("thumbnail")
+                val url = item.optString("url")
+                if (url.isNotBlank()) {
+                    list.add(SearchResult(id, title, subtitle, thumb, url, "YT Music"))
+                }
+            }
+        }.onFailure {
+            // Fallback to iTunes if python script fails or Chaquopy isn't loaded
+            return fetchITunes(query)
+        }
+        return list
+    }
+
+    private fun fetchITunes(query: String): List<SearchResult> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val url = "https://itunes.apple.com/search?term=$encoded&entity=song&limit=15"
+        val conn = runCatching {
+            (URL(url).openConnection() as HttpURLConnection).apply {
+                setRequestProperty("User-Agent", "Mozilla/5.0")
+                connectTimeout = 8000
+                readTimeout = 8000
+            }
+        }.getOrNull() ?: return emptyList()
+
+        val jsonStr = runCatching {
+            if (conn.responseCode == 200) conn.inputStream.bufferedReader().use { it.readText() } else ""
+        }.getOrDefault("")
+        conn.disconnect()
+        if (jsonStr.isBlank()) return emptyList()
+
+        val obj = runCatching { JSONObject(jsonStr) }.getOrNull() ?: return emptyList()
+        val results = obj.optJSONArray("results") ?: return emptyList()
+        
+        val list = mutableListOf<SearchResult>()
+        for (i in 0 until results.length()) {
+            val item = results.optJSONObject(i) ?: continue
+            val trackName = unescapeHtml(item.optString("trackName"))
+            val artistName = unescapeHtml(item.optString("artistName"))
+            var thumb = item.optString("artworkUrl100")
+            if (thumb.isNotBlank()) thumb = thumb.replace("100x100bb", "500x500bb")
+            val trackViewUrl = item.optString("trackViewUrl")
+            if (trackViewUrl.isNotBlank()) {
+                val cleanUrl = trackViewUrl.substringBefore("?")
+                list.add(SearchResult(cleanUrl, trackName, artistName, thumb, cleanUrl, "iTunes Music"))
+            }
+        }
+        return list
+    }
+
+    private fun unescapeHtml(text: String): String {
+        return text.replace("&quot;", "\"").replace("&amp;", "&").replace("&#039;", "'").replace("&lt;", "<").replace("&gt;", ">")
+    }
+
+    fun checkAppUpdate(ctx: Context) {
+        scope.launch {
+            try {
+                val currentVersion = ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "1.0"
+                val url = "https://api.github.com/repos/SweetSamosa/UniversalDL/releases/latest"
+                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    setRequestProperty("Accept", "application/vnd.github.v3+json")
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                }
+                val jsonStr = conn.inputStream.bufferedReader().use { it.readText() }
+                conn.disconnect()
+                val obj = JSONObject(jsonStr)
+                val tagName = obj.optString("tag_name", "").removePrefix("v")
+                
+                if (tagName.isNotBlank() && isNewerVersion(tagName, currentVersion)) {
+                    val body = obj.optString("body", "A new version of UniversalDL is available.")
+                    val assets = obj.optJSONArray("assets")
+                    var downloadUrl = ""
+                    if (assets != null && assets.length() > 0) {
+                        downloadUrl = assets.getJSONObject(0).optString("browser_download_url", "")
+                    }
+                    if (downloadUrl.isEmpty()) {
+                        downloadUrl = obj.optString("html_url", "https://github.com/SweetSamosa/UniversalDL/releases/latest")
+                    }
+                    
+                    edit { copy(
+                        updateInfo = UpdateInfo(tagName, downloadUrl, body),
+                        showUpdateDialog = true
+                    ) }
+                }
+            } catch (e: Exception) {
+                // Ignore network errors on background update check
+            }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        edit { copy(showUpdateDialog = false) }
+    }
+
+    private fun isNewerVersion(remote: String, local: String): Boolean {
+        val rParts = remote.split(".").map { it.toIntOrNull() ?: 0 }
+        val lParts = local.split(".").map { it.toIntOrNull() ?: 0 }
+        val len = maxOf(rParts.size, lParts.size)
+        for (i in 0 until len) {
+            val r = rParts.getOrElse(i) { 0 }
+            val l = lParts.getOrElse(i) { 0 }
+            if (r > l) return true
+            if (r < l) return false
+        }
+        return false
     }
 }

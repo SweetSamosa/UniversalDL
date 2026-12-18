@@ -46,6 +46,7 @@ import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
@@ -58,11 +59,16 @@ import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -181,6 +187,34 @@ fun MainScreen(onPickCookies: () -> Unit) {
         }
     }
 
+    val updateInfo = s.updateInfo
+    if (s.showUpdateDialog && updateInfo != null) {
+        AlertDialog(
+            onDismissRequest = { Manager.dismissUpdateDialog() },
+            title = { Text("Update Available") },
+            text = { 
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Version ${updateInfo.version} is available to download.")
+                    Text(updateInfo.releaseNotes, style = MaterialTheme.typography.bodySmall, maxLines = 10, overflow = TextOverflow.Ellipsis)
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(updateInfo.url))
+                    ctx.startActivity(intent)
+                    Manager.dismissUpdateDialog()
+                }) {
+                    Text("Download")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { Manager.dismissUpdateDialog() }) {
+                    Text("Later")
+                }
+            }
+        )
+    }
+
     Scaffold(
         bottomBar = {
             Column {
@@ -190,18 +224,27 @@ fun MainScreen(onPickCookies: () -> Unit) {
                         selected = s.currentTab == 0,
                         onClick = { Manager.setTab(0) },
                         icon = { Icon(if (s.currentTab == 0) Icons.Filled.Home else Icons.Outlined.Home, contentDescription = "Home") },
-                        label = { Text("Home") }
+                        label = { Text("Home") },
+                        alwaysShowLabel = false
                     )
                     NavigationBarItem(
                         selected = s.currentTab == 1,
                         onClick = { Manager.setTab(1) },
-                        icon = { Icon(if (s.currentTab == 1) Icons.Filled.ContentCut else Icons.Outlined.ContentCut, contentDescription = "Clip Cutter") },
-                        label = { Text("Clip Cutter") }
+                        icon = { Icon(if (s.currentTab == 1) Icons.Filled.Search else Icons.Outlined.Search, contentDescription = "Search") },
+                        label = { Text("Search") },
+                        alwaysShowLabel = false
                     )
                     NavigationBarItem(
                         selected = s.currentTab == 2,
+                        onClick = { Manager.setTab(2) },
+                        icon = { Icon(if (s.currentTab == 2) Icons.Filled.ContentCut else Icons.Outlined.ContentCut, contentDescription = "Clip Cutter") },
+                        label = { Text("Clip Cutter") },
+                        alwaysShowLabel = false
+                    )
+                    NavigationBarItem(
+                        selected = s.currentTab == 3,
                         onClick = {
-                            Manager.setTab(2)
+                            Manager.setTab(3)
                             Manager.refreshDownloads()
                         },
                         icon = {
@@ -209,19 +252,21 @@ fun MainScreen(onPickCookies: () -> Unit) {
                                 BadgedBox(
                                     badge = { Badge() }
                                 ) {
-                                    Icon(if (s.currentTab == 2) Icons.Filled.Download else Icons.Outlined.Download, contentDescription = "Downloads")
+                                    Icon(if (s.currentTab == 3) Icons.Filled.Download else Icons.Outlined.Download, contentDescription = "Downloads")
                                 }
                             } else {
-                                Icon(if (s.currentTab == 2) Icons.Filled.Download else Icons.Outlined.Download, contentDescription = "Downloads")
+                                Icon(if (s.currentTab == 3) Icons.Filled.Download else Icons.Outlined.Download, contentDescription = "Downloads")
                             }
                         },
-                        label = { Text("Downloads") }
+                        label = { Text("Downloads") },
+                        alwaysShowLabel = false
                     )
                     NavigationBarItem(
-                        selected = s.currentTab == 3,
-                        onClick = { Manager.setTab(3) },
-                        icon = { Icon(if (s.currentTab == 3) Icons.Filled.Settings else Icons.Outlined.Settings, contentDescription = "Settings") },
-                        label = { Text("Settings") }
+                        selected = s.currentTab == 4,
+                        onClick = { Manager.setTab(4) },
+                        icon = { Icon(if (s.currentTab == 4) Icons.Filled.Settings else Icons.Outlined.Settings, contentDescription = "Settings") },
+                        label = { Text("Settings") },
+                        alwaysShowLabel = false
                     )
                 }
             }
@@ -230,8 +275,9 @@ fun MainScreen(onPickCookies: () -> Unit) {
         Box(Modifier.fillMaxSize().padding(padding)) {
             when (s.currentTab) {
                 0 -> HomeScreen(s)
-                1 -> ClipCutterScreen(s)
-                2 -> DownloadsScreen(
+                1 -> SearchScreen(s)
+                2 -> ClipCutterScreen(s)
+                3 -> DownloadsScreen(
                     items = s.downloads,
                     onViewItem = { activeViewerItem = it }
                 )
@@ -1118,6 +1164,30 @@ fun SettingsScreen(s: UiState, onPickCookies: () -> Unit) {
                     Spacer(Modifier.width(8.dp))
                     Text(if (s.busy) "Updating Engines…" else "Update Engines (yt-dlp + gallery-dl)")
                 }
+
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("App Updates", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                
+                Text(
+                    "Check GitHub for new app releases and updates.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                
+                Button(
+                    onClick = { Manager.checkAppUpdate(ctx) },
+                    enabled = !s.busy,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
+                ) {
+                    Icon(Icons.Filled.SystemUpdateAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Check for App Updates")
+                }
             }
         }
 
@@ -1131,7 +1201,6 @@ fun SettingsScreen(s: UiState, onPickCookies: () -> Unit) {
             }
         }
 
-        // AMOLED Synced Lyrics Mode Card
         Card(modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
@@ -1211,7 +1280,7 @@ fun SettingsScreen(s: UiState, onPickCookies: () -> Unit) {
                     }
 
                     Text(
-                        text = "UniversalDL v1.1 • Open Source",
+                        text = "UniversalDL v1.1.1 • Open Source",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontWeight = FontWeight.Medium
@@ -1303,6 +1372,131 @@ fun formatFileSize(bytes: Long): String {
     return "%.1f %s".format(bytes / Math.pow(1024.0, digitGroups.toDouble()), units[digitGroups])
 }
 
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun SearchScreen(s: UiState) {
+    val cs = s.searchState
+    val clipboard = LocalClipboardManager.current
+    val ctx = LocalContext.current
+    val focusManager = LocalFocusManager.current
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        OutlinedTextField(
+            value = cs.query,
+            onValueChange = { Manager.setSearchQuery(it) },
+            modifier = Modifier.fillMaxWidth(),
+            placeholder = { Text("Search songs, artists...") },
+            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+            trailingIcon = {
+                if (cs.query.isNotEmpty()) {
+                    IconButton(onClick = { Manager.setSearchQuery("") }) {
+                        Icon(Icons.Filled.Clear, contentDescription = null)
+                    }
+                }
+            },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = {
+                focusManager.clearFocus()
+                Manager.performSearch()
+            })
+        )
+
+        Button(
+            onClick = {
+                focusManager.clearFocus()
+                Manager.performSearch()
+            },
+            modifier = Modifier.fillMaxWidth(),
+            enabled = cs.query.isNotBlank() && !cs.busy
+        ) {
+            if (cs.busy) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    color = MaterialTheme.colorScheme.onPrimary,
+                    strokeWidth = 2.dp
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("Searching...")
+            } else {
+                Text("Search")
+            }
+        }
+
+        if (cs.error.isNotEmpty()) {
+            Text(cs.error, color = MaterialTheme.colorScheme.error)
+        }
+
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(cs.results, key = { it.url }) { item ->
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .combinedClickable(
+                            onClick = {
+                                Manager.setUrl(item.url)
+                                Manager.setOpts(Options(kind = Kind.AUDIO))
+                                Manager.setTab(0)
+                            },
+                            onLongClick = {
+                                clipboard.setText(AnnotatedString(item.url))
+                                android.widget.Toast.makeText(ctx, "Link copied!", android.widget.Toast.LENGTH_SHORT).show()
+                            }
+                        )
+                ) {
+                    Row(
+                        modifier = Modifier.padding(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        AsyncImage(
+                            model = item.thumbnail,
+                            contentDescription = null,
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(RoundedCornerShape(8.dp)),
+                            contentScale = ContentScale.Crop,
+                            error = rememberVectorPainter(Icons.Filled.Audiotrack)
+                        )
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = item.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = item.subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (item.source == "iTunes Music") Color(0xFFE91E63).copy(alpha = 0.2f) else Color(0xFF4CAF50).copy(alpha = 0.2f)
+                        ) {
+                            Text(
+                                text = item.source,
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                                color = if (item.source == "iTunes Music") Color(0xFFC2185B) else Color(0xFF2E7D32),
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun ClipCutterScreen(s: UiState) {
@@ -1324,46 +1518,6 @@ fun ClipCutterScreen(s: UiState) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Top Banner Card
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
-        ) {
-            Row(
-                modifier = Modifier.padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(44.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Filled.ContentCut,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Clip Cutter & Trimmer",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                    )
-                    Text(
-                        text = "Paste YouTube or Twitch link & cut exact video section by timestamp.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
-                    )
-                }
-            }
-        }
-
         // URL Input Card
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {

@@ -1141,7 +1141,7 @@ object Downloader {
     private fun ytdlp(ctx: Context, url: String, o: Options, tmp: File, procId: String, cookies: File?, onProgress: (Float, String) -> Unit) {
         fun runWithClient(client: String?): Boolean {
             val r = buildYoutubeDLRequest(ctx, url, cookies, client)
-            r.addOption("-o", "${tmp.absolutePath}/%(title).80s [%(id)s].%(ext)s")
+            r.addOption("-o", "${tmp.absolutePath}/%(title).100s.%(ext)s")
             applyFormatOptions(r, o, url)
 
             YoutubeDL.getInstance().execute(r, procId) { p, eta, line ->
