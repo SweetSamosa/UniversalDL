@@ -7,7 +7,7 @@
 
     <!-- Primary Container Square with Rounded Corners (Purple to match Theme) -->
     <path
-        android:pathData="M 32,18 h 44 c 7.732,0 14,6.268 14,14 v 44 c 0,7.732 -6.268,14 -14,14 h -44 c -7.732,0 -14,-6.268 -14,-14 v -44 c 0,-7.732 6.268,-14 14,-14 z"
+        android:pathData="M 28,14 h 52 c 7.732,0 14,6.268 14,14 v 52 c 0,7.732 -6.268,14 -14,14 h -52 c -7.732,0 -14,-6.268 -14,-14 v -52 c 0,-7.732 6.268,-14 14,-14 z"
         android:fillColor="#381E72"/>
 
     <!-- Cloud Download Icon matching Home Screen Hero -->
