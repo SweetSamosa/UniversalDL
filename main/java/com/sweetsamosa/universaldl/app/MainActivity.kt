@@ -1828,12 +1828,7 @@ fun SettingsScreen(s: UiState, onPickCookies: () -> Unit) {
 }
 
 private fun isOutsideAccessibilityEnabled(ctx: android.content.Context): Boolean {
-    val expected = "${ctx.packageName}/${ClipboardWatcherAccessibilityService::class.java.name}"
-    val enabledServices = android.provider.Settings.Secure.getString(
-        ctx.contentResolver,
-        android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-    ) ?: return false
-    return enabledServices.split(':').any { it.equals(expected, ignoreCase = true) }
+    return ClipboardWatcherAccessibilityService.isEnabled(ctx)
 }
 
 val GithubIconVector: ImageVector by lazy {

@@ -220,7 +220,27 @@ class ClipboardWatcherAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    private companion object {
-        const val TAG = "UniversalDL_Outside"
+    companion object {
+        private const val TAG = "UniversalDL_Outside"
+
+        fun isEnabled(ctx: android.content.Context): Boolean {
+            val masterEnabled = runCatching {
+                android.provider.Settings.Secure.getInt(
+                    ctx.contentResolver,
+                    android.provider.Settings.Secure.ACCESSIBILITY_ENABLED,
+                    0
+                ) == 1
+            }.getOrDefault(false)
+            if (!masterEnabled) return false
+
+            val enabledServices = android.provider.Settings.Secure.getString(
+                ctx.contentResolver,
+                android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            ) ?: return false
+            val expected = android.content.ComponentName(ctx, ClipboardWatcherAccessibilityService::class.java)
+            return enabledServices.split(':').any { raw ->
+                android.content.ComponentName.unflattenFromString(raw.trim()) == expected
+            }
+        }
     }
 }

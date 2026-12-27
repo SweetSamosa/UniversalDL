@@ -82,6 +82,7 @@ class OutsideDownloadService : Service() {
     }
 
     private fun buildMonitorNotification(): Notification {
+        val a11yActive = ClipboardWatcherAccessibilityService.isEnabled(this)
         val checkIntent = Intent(this, OutsideDownloadActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(OutsideDownloadActivity.EXTRA_CHECK_CLIPBOARD, true)
@@ -90,9 +91,15 @@ class OutsideDownloadService : Service() {
         val checkPi = PendingIntent.getActivity(
             this, 201, checkIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val openAppIntent = Intent(this, MainActivity::class.java)
-        val openAppPi = PendingIntent.getActivity(
-            this, 202, openAppIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val primaryIntent = if (a11yActive) {
+            Intent(this, MainActivity::class.java)
+        } else {
+            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+        }
+        val primaryPi = PendingIntent.getActivity(
+            this, 202, primaryIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val stopIntent = Intent(this, OutsideDownloadService::class.java).apply {
             action = ACTION_STOP
@@ -101,13 +108,20 @@ class OutsideDownloadService : Service() {
             this, 203, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val title = if (a11yActive) "Outside Download Active" else "Enable Accessibility for Copy Icon"
+        val body = if (a11yActive) {
+            "Watching copied YouTube, video, audio, GIF & image links"
+        } else {
+            "Auto-detect helper is off — tap to turn on, or tap Check Link"
+        }
+
         return Notification.Builder(this, CH_MONITOR)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("Outside Download Active")
-            .setContentText("Watching copied YouTube, video, audio, GIF & image links")
+            .setContentTitle(title)
+            .setContentText(body)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setContentIntent(openAppPi)
+            .setContentIntent(primaryPi)
             .addAction(Notification.Action.Builder(null, "Check Link", checkPi).build())
             .addAction(Notification.Action.Builder(null, "Stop", stopPi).build())
             .build()
