@@ -113,9 +113,19 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(i: Intent?) {
         val intent = i ?: return
+        val openTab = intent.getIntExtra(DownloadService.EXTRA_OPEN_TAB, -1)
+        if (openTab >= 0) {
+            Manager.setTab(openTab)
+            if (openTab == 3) Manager.refreshDownloads()
+            intent.removeExtra(DownloadService.EXTRA_OPEN_TAB)
+        }
         if (intent.action == Intent.ACTION_SEND) {
             val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return
-            Regex("https?://\\S+").find(text)?.value?.let { Manager.setUrl(it) }
+            val urls = LinkDetector.extractUrls(text)
+            if (urls.isNotEmpty()) {
+                Manager.setUrl(urls.joinToString("\n"), fromPasteOrShare = true)
+                Manager.setTab(0)
+            }
         } else if (intent.action == Intent.ACTION_VIEW) {
             val uri = intent.data ?: return
             val type = intent.type ?: ""
@@ -361,7 +371,7 @@ fun HomeScreen(s: UiState) {
                     value = s.url,
                     onValueChange = Manager::setUrl,
                     modifier = Modifier.fillMaxWidth(),
-                    placeholder = { Text("Paste link here…") },
+                    placeholder = { Text("Paste up to ${Manager.MAX_LINKS_PER_BATCH} links (one per line)…") },
                     leadingIcon = { Icon(Icons.Filled.Link, contentDescription = null) },
                     trailingIcon = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -371,29 +381,121 @@ fun HomeScreen(s: UiState) {
                                 }
                             }
                             IconButton(onClick = {
-                                clipboard.getText()?.text?.let { Manager.setUrl(it) }
+                                clipboard.getText()?.text?.let { pasted ->
+                                    if (s.parsedUrls.isNotEmpty()) {
+                                        Manager.appendUrls(pasted)
+                                    } else {
+                                        Manager.setUrl(pasted, fromPasteOrShare = true)
+                                    }
+                                }
                             }) {
                                 Icon(Icons.Filled.ContentPaste, contentDescription = "Paste from clipboard")
                             }
                         }
                     },
                     shape = RoundedCornerShape(16.dp),
-                    singleLine = true
+                    singleLine = false,
+                    minLines = 1,
+                    maxLines = 6
                 )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedButton(
-                        onClick = Manager::fetch,
-                        enabled = s.ready && !s.busy && s.url.isNotBlank()
+                if (s.batchNotice.isNotEmpty()) {
+                    Text(
+                        text = s.batchNotice,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+
+                if (s.parsedUrls.size > 1) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Fetch info")
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${s.parsedUrls.size} / ${Manager.MAX_LINKS_PER_BATCH} links • Auto-downloading",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            TextButton(
+                                onClick = { Manager.setUrl("") },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text("Clear all", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        s.parsedUrls.forEach { link ->
+                            val effectiveKind = if (s.applySelectedFormatToAll) o.kind else LinkDetector.detect(link)
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    val icon = when (effectiveKind) {
+                                        Kind.VIDEO -> Icons.Filled.Movie
+                                        Kind.AUDIO -> Icons.Filled.Audiotrack
+                                        Kind.IMAGE -> Icons.Filled.Image
+                                        Kind.GIF -> Icons.Filled.Gif
+                                    }
+                                    Icon(
+                                        imageVector = icon,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            text = link.substringAfter("://"),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = if (s.applySelectedFormatToAll) {
+                                                Manager.formatSummary(o)
+                                            } else {
+                                                LinkDetector.displayLabel(link, effectiveKind)
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { Manager.removeUrl(link) },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Clear,
+                                            contentDescription = "Remove link",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
+                }
+
+                if (s.parsedUrls.isNotEmpty() && s.parsedUrls.size < Manager.MAX_LINKS_PER_BATCH) {
+                    Text(
+                        text = "${s.parsedUrls.size}/${Manager.MAX_LINKS_PER_BATCH} • Tap paste icon to add more",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.fillMaxWidth(),
+                        textAlign = TextAlign.End
+                    )
                 }
             }
         }
@@ -407,10 +509,24 @@ fun HomeScreen(s: UiState) {
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text(
-                    text = "Type & Format Options",
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (s.applySelectedFormatToAll) "Desired Format (All Links)" else "Type & Format Options (Auto)",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                    )
+                    if (s.applySelectedFormatToAll) {
+                        TextButton(
+                            onClick = Manager::useAutoFormat,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                        ) {
+                            Text("Reset Auto", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
 
                 // Type selector chips
                 Row(
@@ -552,8 +668,8 @@ fun HomeScreen(s: UiState) {
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                if (s.busy) {
-                    if (s.progress >= 0f) {
+                if (s.fetching || s.busy) {
+                    if (!s.fetching && s.progress >= 0f) {
                         LinearProgressIndicator(
                             progress = { s.progress },
                             modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp))
@@ -566,15 +682,15 @@ fun HomeScreen(s: UiState) {
                 }
 
                 Text(
-                    text = s.status,
+                    text = if (s.fetching) "Fetching info…" else s.status,
                     style = MaterialTheme.typography.bodySmall,
                     textAlign = TextAlign.Center,
                     fontWeight = FontWeight.Medium
                 )
 
-                if (!s.busy && (s.status.contains("bot check", ignoreCase = true) || s.status.contains("cookies", ignoreCase = true))) {
+                if (!s.busy && !s.fetching && (s.status.contains("bot check", ignoreCase = true) || s.status.contains("cookies", ignoreCase = true))) {
                     OutlinedButton(
-                        onClick = { Manager.setTab(2) },
+                        onClick = { Manager.setTab(4) },
                         modifier = Modifier.padding(top = 2.dp)
                     ) {
                         Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -583,36 +699,217 @@ fun HomeScreen(s: UiState) {
                     }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    if (s.busy) {
-                        OutlinedButton(
-                            onClick = Manager::cancel,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Filled.Stop, contentDescription = null)
-                            Spacer(Modifier.width(6.dp))
-                            Text("Cancel")
-                        }
-                    } else {
+                val activeTaskCount = s.activeTasks.count { it.state == TaskStatus.QUEUED || it.state == TaskStatus.DOWNLOADING }
+                val linkCount = s.parsedUrls.size
+                val isAutoStarting = s.autoDownloadCountdownSec > 0 && linkCount > 0
+
+                if (s.fetching) {
+                    OutlinedButton(
+                        onClick = Manager::cancelFetch,
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Icon(Icons.Filled.Clear, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Cancel", fontWeight = FontWeight.SemiBold)
+                    }
+                } else if (isAutoStarting) {
+                    Text(
+                        text = "Auto-starting $linkCount download${if (linkCount > 1) "s" else ""} in ${s.autoDownloadCountdownSec}s (${Manager.formatSummary(o)})…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         Button(
                             onClick = Manager::download,
-                            enabled = s.ready && s.url.isNotBlank(),
-                            modifier = Modifier.fillMaxWidth().height(50.dp),
-                            shape = RoundedCornerShape(14.dp),
-                            colors = if (s.isDownloadedForCurrentOpts) {
-                                ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.tertiary)
-                            } else {
-                                ButtonDefaults.buttonColors()
-                            }
+                            enabled = s.ready,
+                            modifier = Modifier.weight(1f).height(48.dp),
+                            shape = RoundedCornerShape(14.dp)
                         ) {
-                            val buttonIcon = if (s.isDownloadedForCurrentOpts) Icons.Filled.CheckCircle else Icons.Filled.Download
-                            val buttonText = if (s.isDownloadedForCurrentOpts) "Download Completed ✓" else "Download ${o.kind.name}"
-                            Icon(buttonIcon, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text(buttonText, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                            Icon(Icons.Filled.Download, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Start Now", fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = Manager::cancelAutoDownload,
+                            modifier = Modifier.height(48.dp),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Text("Cancel")
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (linkCount > 0) {
+                            Button(
+                                onClick = Manager::download,
+                                enabled = s.ready,
+                                modifier = Modifier.weight(1f).height(50.dp),
+                                shape = RoundedCornerShape(14.dp)
+                            ) {
+                                Icon(Icons.Filled.Download, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = if (linkCount > 1) "Download All ($linkCount)" else "Download ${o.kind.name}",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        } else if (activeTaskCount == 0) {
+                            Text(
+                                text = "Paste up to ${Manager.MAX_LINKS_PER_BATCH} links above — downloads start automatically",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+
+                        if (s.busy || activeTaskCount > 0) {
+                            OutlinedButton(
+                                onClick = Manager::cancelAllTasks,
+                                modifier = (if (linkCount == 0) Modifier.fillMaxWidth() else Modifier).height(50.dp),
+                                shape = RoundedCornerShape(14.dp)
+                            ) {
+                                Icon(Icons.Filled.Stop, contentDescription = "Cancel all")
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (activeTaskCount > 1) "Stop All" else "Cancel")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Live Multi-Download Queue (shown only when 2+ downloads are active)
+        val liveTasks = s.activeTasks.filter {
+            it.state == TaskStatus.QUEUED || it.state == TaskStatus.DOWNLOADING
+        }
+        if (liveTasks.size > 1) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Download Queue (${liveTasks.size} active)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    liveTasks.forEach { task ->
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surface
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    val fallbackIcon = when (task.opts.kind) {
+                                        Kind.VIDEO -> Icons.Filled.Movie
+                                        Kind.AUDIO -> Icons.Filled.Audiotrack
+                                        Kind.IMAGE -> Icons.Filled.Image
+                                        Kind.GIF -> Icons.Filled.Gif
+                                    }
+                                    val tintColor = MaterialTheme.colorScheme.primary
+
+                                    // Thumbnail with fallback icon badge
+                                    Box(
+                                        modifier = Modifier
+                                            .size(50.dp)
+                                            .clip(RoundedCornerShape(10.dp)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (!task.thumbnail.isNullOrBlank()) {
+                                            AsyncImage(
+                                                model = task.thumbnail,
+                                                contentDescription = null,
+                                                modifier = Modifier.fillMaxSize(),
+                                                contentScale = ContentScale.Crop,
+                                                error = rememberVectorPainter(fallbackIcon),
+                                                placeholder = rememberVectorPainter(fallbackIcon)
+                                            )
+                                        } else {
+                                            Surface(
+                                                modifier = Modifier.fillMaxSize(),
+                                                color = tintColor.copy(alpha = 0.14f)
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Icon(
+                                                        imageVector = fallbackIcon,
+                                                        contentDescription = null,
+                                                        tint = tintColor,
+                                                        modifier = Modifier.size(22.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    val displayTitle = task.title
+                                        .takeIf { it.isNotBlank() && !it.startsWith("http://", ignoreCase = true) && !it.startsWith("https://", ignoreCase = true) }
+                                        ?: if (task.metadataLoaded) {
+                                            "${LinkDetector.displayLabel(task.url, task.opts.kind)} media"
+                                        } else {
+                                            "Fetching title…"
+                                        }
+
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            text = displayTitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${Manager.formatSummary(task.opts)} • ${task.statusText}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { Manager.cancelTask(task.id) },
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Icon(Icons.Filled.Stop, contentDescription = "Cancel", modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                                if (task.state == TaskStatus.DOWNLOADING) {
+                                    if (task.progress >= 0f) {
+                                        LinearProgressIndicator(
+                                            progress = { task.progress },
+                                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp))
+                                        )
+                                    } else {
+                                        LinearProgressIndicator(
+                                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp))
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1168,29 +1465,213 @@ fun SettingsScreen(s: UiState, onPickCookies: () -> Unit) {
             }
         }
 
+        // Enable Outside Download Card (above App Updates)
+        val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+        var canDrawOverlays by remember { mutableStateOf(android.provider.Settings.canDrawOverlays(ctx)) }
+        var isA11yEnabled by remember { mutableStateOf(isOutsideAccessibilityEnabled(ctx)) }
+
+        DisposableEffect(lifecycleOwner) {
+            val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                    canDrawOverlays = android.provider.Settings.canDrawOverlays(ctx)
+                    isA11yEnabled = isOutsideAccessibilityEnabled(ctx)
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "Enable Outside Download",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "When you copy a YouTube, video, audio, GIF, or image link outside the app (excluding plain text), show a download option that opens in your default format.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(
+                        checked = s.outsideDownloadEnabled,
+                        onCheckedChange = { enabled ->
+                            Manager.setOutsideDownloadEnabled(ctx, enabled)
+                            if (enabled && !android.provider.Settings.canDrawOverlays(ctx)) {
+                                android.widget.Toast.makeText(
+                                    ctx,
+                                    "Grant 'Display over other apps' below for the floating Download button.",
+                                    android.widget.Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    )
+                }
+
+                if (s.outsideDownloadEnabled) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    // Overlay Permission Row
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Floating Download Button", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = if (canDrawOverlays) "Overlay permission granted" else "Allow 'Display over other apps'",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (canDrawOverlays) Color(0xFF2E7D32) else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (!canDrawOverlays) {
+                            OutlinedButton(
+                                onClick = {
+                                    val intent = Intent(
+                                        android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                        Uri.parse("package:${ctx.packageName}")
+                                    )
+                                    ctx.startActivity(intent)
+                                },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text("Allow")
+                            }
+                        } else {
+                            Icon(Icons.Filled.CheckCircle, contentDescription = "Granted", tint = Color(0xFF2E7D32))
+                        }
+                    }
+
+                    // Accessibility Helper Row (Android 10+ background clipboard detection)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Auto-Detect Copied Links", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = if (isA11yEnabled) {
+                                    "Accessibility helper active"
+                                } else {
+                                    "Enable helper for automatic popup on copy (Android 10+), or use notification 'Check Link'"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isA11yEnabled) Color(0xFF2E7D32) else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (!isA11yEnabled) {
+                            OutlinedButton(
+                                onClick = {
+                                    runCatching {
+                                        ctx.startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text("Setup")
+                            }
+                        } else {
+                            Icon(Icons.Filled.CheckCircle, contentDescription = "Active", tint = Color(0xFF2E7D32))
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    Text(
+                        text = "Default Download Format",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+
+                    Text("Video Container & Quality", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf("mp4", "mkv", "webm").forEach { fmt ->
+                            FilterChip(
+                                selected = s.defaultOutsideVideoFormat == fmt,
+                                onClick = { Manager.setDefaultOutsideFormat(videoFormat = fmt) },
+                                label = { Text(fmt.uppercase()) }
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf("Best" to 0, "4K" to 2160, "1080p" to 1080, "720p" to 720, "480p" to 480).forEach { (resLabel, res) ->
+                            FilterChip(
+                                selected = s.defaultOutsideMaxHeight == res,
+                                onClick = { Manager.setDefaultOutsideFormat(maxHeight = res) },
+                                label = { Text(resLabel) }
+                            )
+                        }
+                    }
+
+                    Text("Audio Format", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf("mp3", "m4a", "opus", "flac", "wav").forEach { fmt ->
+                            FilterChip(
+                                selected = s.defaultOutsideAudioFormat == fmt,
+                                onClick = { Manager.setDefaultOutsideFormat(audioFormat = fmt) },
+                                label = { Text(fmt.uppercase()) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // App Updates Card (below Enable Outside Download, above Save Location)
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("App Updates", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                
+
                 Text(
                     "Check GitHub for new app releases and updates.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                
+
                 Button(
                     onClick = { Manager.checkAppUpdate(ctx) },
                     enabled = !s.busy,
                     modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    )
                 ) {
                     Icon(Icons.Filled.SystemUpdateAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("Check for App Updates")
+                    Text("Check for App Updates", fontWeight = FontWeight.SemiBold)
                 }
             }
         }
 
+        // Save Location Card (below App Updates)
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Save Location", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
@@ -1280,7 +1761,7 @@ fun SettingsScreen(s: UiState, onPickCookies: () -> Unit) {
                     }
 
                     Text(
-                        text = "UniversalDL v1.2.0 • Open Source",
+                        text = "UniversalDL v1.2.1 • Open Source",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontWeight = FontWeight.Medium
@@ -1348,6 +1829,15 @@ fun SettingsScreen(s: UiState, onPickCookies: () -> Unit) {
             }
         }
     }
+}
+
+private fun isOutsideAccessibilityEnabled(ctx: android.content.Context): Boolean {
+    val expected = "${ctx.packageName}/${ClipboardWatcherAccessibilityService::class.java.name}"
+    val enabledServices = android.provider.Settings.Secure.getString(
+        ctx.contentResolver,
+        android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+    ) ?: return false
+    return enabledServices.split(':').any { it.equals(expected, ignoreCase = true) }
 }
 
 val GithubIconVector: ImageVector by lazy {

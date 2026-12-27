@@ -5,20 +5,25 @@ import android.content.Intent
 import android.net.Uri
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.UUID
 
 data class SearchResult(
     val id: String,
@@ -59,16 +64,38 @@ data class UpdateInfo(
     val releaseNotes: String
 )
 
+enum class TaskStatus { QUEUED, DOWNLOADING, COMPLETED, FAILED, CANCELLED }
+
+data class DownloadTask(
+    val id: String = UUID.randomUUID().toString(),
+    val url: String,
+    val procId: String = "dl_${UUID.randomUUID().toString().take(8)}",
+    val opts: Options,
+    val title: String = "",
+    val thumbnail: String? = null,
+    val metadataLoaded: Boolean = false,
+    val progress: Float = -1f,
+    val statusText: String = "Queued",
+    val state: TaskStatus = TaskStatus.QUEUED,
+    val filesSaved: Int = 0
+)
+
 data class UiState(
     val url: String = "",
+    val parsedUrls: List<String> = emptyList(),
     val info: MediaInfo? = null,
     val opts: Options = Options(),
+    val applySelectedFormatToAll: Boolean = false,
     val status: String = "Starting engine…",
+    val batchNotice: String = "",
+    val autoDownloadCountdownSec: Int = 0,
     val progress: Float = -1f,   // 0..1 = determinate, <0 = indeterminate (while busy)
     val busy: Boolean = false,
+    val fetching: Boolean = false,
     val ready: Boolean = false,
     val hasCookies: Boolean = false,
     val downloads: List<DownloadedItem> = emptyList(),
+    val activeTasks: List<DownloadTask> = emptyList(),
     val currentTab: Int = 0, // 0 = Home, 1 = Search, 2 = Clip Cutter, 3 = Downloads, 4 = Settings
     val searchState: SearchState = SearchState(),
     val clipState: ClipState = ClipState(),
@@ -79,17 +106,36 @@ data class UiState(
     val isDownloadedForCurrentOpts: Boolean = false,
     val hasNewDownloads: Boolean = false,
     val isAmoledLyrics: Boolean = false,
+    val outsideDownloadEnabled: Boolean = false,
+    val defaultOutsideVideoFormat: String = "mp4",
+    val defaultOutsideMaxHeight: Int = 1080,
+    val defaultOutsideAudioFormat: String = "mp3",
     val updateInfo: UpdateInfo? = null,
     val showUpdateDialog: Boolean = false
 )
 
 /** Process-wide owner of all work, so downloads outlive the Activity (the foreground service keeps the process alive). */
 object Manager {
+    const val MAX_CONCURRENT_DOWNLOADS = 3
+    const val MAX_LINKS_PER_BATCH = 10
+    private const val PREFS_NAME = "universaldl_settings"
+    private const val KEY_AMOLED = "amoled_lyrics"
+    private const val KEY_OUTSIDE_ENABLED = "outside_download_enabled"
+    private const val KEY_OUTSIDE_VIDEO_FMT = "outside_video_format"
+    private const val KEY_OUTSIDE_MAX_HEIGHT = "outside_max_height"
+    private const val KEY_OUTSIDE_AUDIO_FMT = "outside_audio_format"
+
     val ui = MutableStateFlow(UiState())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private const val PROC = "dl"
     private var app: Context? = null
     private var fetchJob: Job? = null
+    private var autoDownloadJob: Job? = null
+    private val downloadSemaphore = Semaphore(MAX_CONCURRENT_DOWNLOADS)
+    private val metadataSemaphore = Semaphore(2)
+    private var readySignal = CompletableDeferred<Boolean>()
+    private val taskJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
+    private val taskCancelledIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private fun edit(f: UiState.() -> UiState) = ui.update { it.f() }
     private fun msg(e: Throwable): String {
@@ -123,16 +169,28 @@ object Manager {
         }
         val a = ctx.applicationContext
         app = a
-        val prefs = a.getSharedPreferences("universaldl_settings", Context.MODE_PRIVATE)
-        val savedAmoled = prefs.getBoolean("amoled_lyrics", false)
+        val prefs = a.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val savedAmoled = prefs.getBoolean(KEY_AMOLED, false)
+        val savedOutside = prefs.getBoolean(KEY_OUTSIDE_ENABLED, false)
+        val savedVidFmt = prefs.getString(KEY_OUTSIDE_VIDEO_FMT, "mp4") ?: "mp4"
+        val savedMaxHeight = prefs.getInt(KEY_OUTSIDE_MAX_HEIGHT, 1080)
+        val savedAudFmt = prefs.getString(KEY_OUTSIDE_AUDIO_FMT, "mp3") ?: "mp3"
 
         edit {
             copy(
                 hasCookies = cookies(a) != null,
-                isAmoledLyrics = savedAmoled
+                isAmoledLyrics = savedAmoled,
+                outsideDownloadEnabled = savedOutside,
+                defaultOutsideVideoFormat = savedVidFmt,
+                defaultOutsideMaxHeight = savedMaxHeight,
+                defaultOutsideAudioFormat = savedAudFmt
             )
         }
-        
+
+        if (savedOutside) {
+            runCatching { OutsideDownloadService.start(a) }
+        }
+
         checkAppUpdate(a)
 
         scope.launch {
@@ -143,6 +201,7 @@ object Manager {
                 val ytVer = Downloader.version(a) ?: "Installed"
                 val gdlVer = runCatching { Gallery.version(a) }.getOrDefault("Installed")
                 edit { copy(ready = true, status = "Ready", ytVersion = ytVer, gdlVersion = gdlVer) }
+                if (!readySignal.isCompleted) readySignal.complete(true)
                 runCatching { Downloader.updateEngine(a) }
                 runCatching {
                     Gallery.update(a)
@@ -151,6 +210,7 @@ object Manager {
                 }
             } catch (e: Exception) {
                 edit { copy(status = "Engine failed: ${msg(e)}") }
+                if (!readySignal.isCompleted) readySignal.complete(false)
             }
             refreshDownloads()
         }
@@ -159,44 +219,238 @@ object Manager {
     fun setTab(tab: Int) = edit {
         copy(
             currentTab = tab,
-            hasNewDownloads = if (tab == 2) false else hasNewDownloads
+            hasNewDownloads = if (tab == 3) false else hasNewDownloads
         )
     }
 
     fun toggleAmoledLyrics() {
         val valNew = !ui.value.isAmoledLyrics
         edit { copy(isAmoledLyrics = valNew) }
-        app?.getSharedPreferences("universaldl_settings", Context.MODE_PRIVATE)?.edit()?.putBoolean("amoled_lyrics", valNew)?.apply()
+        app?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit()?.putBoolean(KEY_AMOLED, valNew)?.apply()
     }
 
-    fun setUrl(u: String) {
-        val trimmed = u.trim()
-        val normalized = LinkDetector.normalizeUrl(trimmed)
-        val detectedKind = LinkDetector.detect(normalized)
+    fun setOutsideDownloadEnabled(ctx: Context, enabled: Boolean) {
+        val a = ctx.applicationContext
+        app = app ?: a
+        edit { copy(outsideDownloadEnabled = enabled) }
+        a.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_OUTSIDE_ENABLED, enabled)
+            .apply()
+        if (enabled) {
+            runCatching { OutsideDownloadService.start(a) }
+        } else {
+            runCatching { OutsideDownloadService.stop(a) }
+        }
+    }
+
+    fun setDefaultOutsideFormat(
+        videoFormat: String = ui.value.defaultOutsideVideoFormat,
+        maxHeight: Int = ui.value.defaultOutsideMaxHeight,
+        audioFormat: String = ui.value.defaultOutsideAudioFormat
+    ) {
         edit {
             copy(
-                url = normalized,
-                info = null,
-                isDownloadedForCurrentOpts = false,
-                opts = opts.copy(kind = detectedKind)
+                defaultOutsideVideoFormat = videoFormat,
+                defaultOutsideMaxHeight = maxHeight,
+                defaultOutsideAudioFormat = audioFormat
             )
         }
-        if (normalized.startsWith("http://", ignoreCase = true) || normalized.startsWith("https://", ignoreCase = true)) {
+        app?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit()
+            ?.putString(KEY_OUTSIDE_VIDEO_FMT, videoFormat)
+            ?.putInt(KEY_OUTSIDE_MAX_HEIGHT, maxHeight)
+            ?.putString(KEY_OUTSIDE_AUDIO_FMT, audioFormat)
+            ?.apply()
+    }
+
+    fun defaultOptionsFor(kind: Kind): Options {
+        val s = ui.value
+        return Options(
+            kind = kind,
+            videoFormat = s.defaultOutsideVideoFormat,
+            maxHeight = s.defaultOutsideMaxHeight,
+            audioFormat = s.defaultOutsideAudioFormat
+        )
+    }
+
+    fun formatSummary(opts: Options): String = when (opts.kind) {
+        Kind.VIDEO -> {
+            val res = when {
+                opts.maxHeight <= 0 -> "Best"
+                opts.maxHeight >= 2160 -> "4K (${opts.maxHeight}p)"
+                opts.maxHeight >= 1440 -> "2K (${opts.maxHeight}p)"
+                else -> "${opts.maxHeight}p"
+            }
+            "VIDEO • ${opts.videoFormat.uppercase()} • $res"
+        }
+        Kind.AUDIO -> "AUDIO • ${opts.audioFormat.uppercase()}"
+        Kind.GIF -> "GIF • 480p 12fps"
+        Kind.IMAGE -> "IMAGE • Original"
+    }
+
+    fun setUrl(u: String, fromPasteOrShare: Boolean = false) {
+        val rawExtracted = LinkDetector.extractUrls(u)
+        val wasTrimmed = rawExtracted.size > MAX_LINKS_PER_BATCH
+        val extracted = rawExtracted.take(MAX_LINKS_PER_BATCH)
+        val notice = if (wasTrimmed) "Limit is $MAX_LINKS_PER_BATCH links at a time — kept first $MAX_LINKS_PER_BATCH" else ""
+
+        if (extracted.isEmpty()) {
             fetchJob?.cancel()
-            fetchJob = scope.launch {
-                delay(400) // Debounce auto-fetch when typing
-                val resolved = LinkDetector.resolveRedirects(normalized)
-                val newKind = LinkDetector.detect(resolved)
-                edit { copy(url = resolved, opts = opts.copy(kind = newKind)) }
-                fetchInternal(resolved)
+            autoDownloadJob?.cancel()
+            edit {
+                copy(
+                    url = u,
+                    parsedUrls = emptyList(),
+                    info = null,
+                    batchNotice = "",
+                    autoDownloadCountdownSec = 0,
+                    isDownloadedForCurrentOpts = false
+                )
+            }
+            return
+        }
+
+        if (extracted.size > 1) {
+            fetchJob?.cancel()
+            val displayText = if (wasTrimmed) extracted.joinToString("\n") else u
+            edit {
+                copy(
+                    url = displayText,
+                    parsedUrls = extracted,
+                    info = null,
+                    batchNotice = notice,
+                    isDownloadedForCurrentOpts = false,
+                    status = if (activeTasks.any { it.state == TaskStatus.DOWNLOADING || it.state == TaskStatus.QUEUED }) status else "${extracted.size} / $MAX_LINKS_PER_BATCH links ready"
+                )
+            }
+            scheduleAutoDownload()
+            return
+        }
+
+        val single = extracted.first()
+        val detectedKind = LinkDetector.detect(single)
+        val displayUrl = if (u.contains('\n') && !wasTrimmed) u else single
+        edit {
+            copy(
+                url = displayUrl,
+                parsedUrls = listOf(single),
+                info = null,
+                batchNotice = notice,
+                isDownloadedForCurrentOpts = false,
+                opts = if (applySelectedFormatToAll) opts else opts.copy(kind = detectedKind)
+            )
+        }
+
+        fetchJob?.cancel()
+        fetchJob = scope.launch {
+            delay(400) // Debounce auto-fetch when typing
+            val resolved = LinkDetector.resolveRedirects(single)
+            val newKind = LinkDetector.detect(resolved)
+            edit {
+                if (parsedUrls.size == 1 && parsedUrls.first() == single) {
+                    copy(
+                        url = if (url.contains('\n')) url else resolved,
+                        parsedUrls = listOf(resolved),
+                        opts = if (applySelectedFormatToAll) opts else opts.copy(kind = newKind)
+                    )
+                } else this
+            }
+            fetchInternal(resolved)
+        }
+
+        val looksComplete = fromPasteOrShare ||
+            LinkDetector.detectOutsideMediaKind(single) != null ||
+            single.substringAfter("://").contains('/')
+        if (looksComplete) {
+            scheduleAutoDownload()
+        }
+    }
+
+    fun appendUrls(rawText: String) {
+        val incoming = LinkDetector.extractUrls(rawText)
+        if (incoming.isEmpty()) {
+            if (ui.value.url.isBlank()) setUrl(rawText, fromPasteOrShare = true)
+            return
+        }
+        val combined = (ui.value.parsedUrls + incoming).distinct()
+        val wasTrimmed = combined.size > MAX_LINKS_PER_BATCH
+        val capped = combined.take(MAX_LINKS_PER_BATCH)
+        setUrl(capped.joinToString("\n"), fromPasteOrShare = true)
+        if (wasTrimmed) {
+            edit { copy(batchNotice = "Limit is $MAX_LINKS_PER_BATCH links at a time — kept first $MAX_LINKS_PER_BATCH") }
+        }
+    }
+
+    fun removeUrl(urlToRemove: String) {
+        val remaining = ui.value.parsedUrls.filterNot { it == urlToRemove }
+        setUrl(remaining.joinToString("\n"), fromPasteOrShare = false)
+    }
+
+    fun setOpts(o: Options) {
+        edit { copy(opts = o, applySelectedFormatToAll = true, isDownloadedForCurrentOpts = false) }
+        if (ui.value.parsedUrls.isNotEmpty()) {
+            scheduleAutoDownload()
+        }
+    }
+
+    fun useAutoFormat() {
+        edit { copy(applySelectedFormatToAll = false) }
+        if (ui.value.parsedUrls.size == 1) {
+            val detected = LinkDetector.detect(ui.value.parsedUrls.first())
+            edit { copy(opts = opts.copy(kind = detected)) }
+        }
+        if (ui.value.parsedUrls.isNotEmpty()) {
+            scheduleAutoDownload()
+        }
+    }
+
+    fun cancelAutoDownload() {
+        autoDownloadJob?.cancel()
+        edit {
+            val hasRunning = activeTasks.any { it.state == TaskStatus.QUEUED || it.state == TaskStatus.DOWNLOADING }
+            copy(
+                autoDownloadCountdownSec = 0,
+                status = if (hasRunning) status else "${parsedUrls.size} link(s) paused — tap Download when ready"
+            )
+        }
+    }
+
+    private fun scheduleAutoDownload() {
+        autoDownloadJob?.cancel()
+        val count = ui.value.parsedUrls.size
+        if (count == 0) {
+            edit { copy(autoDownloadCountdownSec = 0) }
+            return
+        }
+        autoDownloadJob = scope.launch {
+            for (sec in 2 downTo 1) {
+                if (ui.value.parsedUrls.isEmpty()) return@launch
+                edit { copy(autoDownloadCountdownSec = sec) }
+                delay(1000)
+            }
+            edit { copy(autoDownloadCountdownSec = 0) }
+            if (ui.value.parsedUrls.isNotEmpty()) {
+                download()
             }
         }
     }
 
-    fun setOpts(o: Options) = edit { copy(opts = o, isDownloadedForCurrentOpts = false) }
+    fun cancelFetch() {
+        fetchJob?.cancel()
+        fetchJob = null
+        autoDownloadJob?.cancel()
+        autoDownloadJob = null
+        edit {
+            val hasRunning = activeTasks.any { it.state == TaskStatus.QUEUED || it.state == TaskStatus.DOWNLOADING }
+            copy(
+                fetching = false,
+                autoDownloadCountdownSec = 0,
+                status = if (hasRunning) status else "Cancelled"
+            )
+        }
+    }
 
     fun fetch() {
-        val u = ui.value.url.trim()
+        val u = ui.value.parsedUrls.firstOrNull() ?: ui.value.url.trim()
         if (u.isBlank()) return
         fetchJob?.cancel()
         fetchJob = scope.launch { fetchInternal(u) }
@@ -204,47 +458,319 @@ object Manager {
 
     private fun fetchInternal(url: String) {
         val a = app ?: return
-        if (ui.value.busy || url.isBlank()) return
-        edit { copy(busy = true, progress = -1f, status = "Fetching info…") }
+        if (ui.value.fetching || url.isBlank()) return
+        edit {
+            val hasRunning = activeTasks.any { it.state == TaskStatus.QUEUED || it.state == TaskStatus.DOWNLOADING }
+            copy(fetching = true, status = if (hasRunning) status else "Fetching info…")
+        }
         try {
             val i = Downloader.info(url, cookies(a))
-            edit { copy(info = i, status = "Ready") }
+            edit {
+                val hasRunning = activeTasks.any { it.state == TaskStatus.QUEUED || it.state == TaskStatus.DOWNLOADING }
+                copy(info = i, status = if (hasRunning) status else "Ready")
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             val m = msg(e)
-            edit { copy(info = MediaInfo(url, "", null, 0), status = "No preview ($m). You can still try Download.") }
+            edit {
+                val hasRunning = activeTasks.any { it.state == TaskStatus.QUEUED || it.state == TaskStatus.DOWNLOADING }
+                copy(
+                    info = MediaInfo("", "", null, 0),
+                    status = if (hasRunning) status else "No preview ($m). Downloading directly…"
+                )
+            }
         } finally {
-            edit { copy(busy = false) }
+            edit { copy(fetching = false) }
         }
     }
 
     fun download() {
         val ctx = app ?: return
+        autoDownloadJob?.cancel()
+        fetchJob?.cancel()
         val st = ui.value
-        val urlToDl = st.url.trim()
-        if (urlToDl.isBlank()) return
-        edit { copy(busy = true, progress = 0f, status = "Starting…") }
-        runCatching { ctx.startForegroundService(Intent(ctx, DownloadService::class.java)) }
+        val urls = st.parsedUrls.ifEmpty {
+            val single = st.url.trim()
+            if (single.isBlank()) emptyList() else LinkDetector.extractUrls(single).ifEmpty { listOf(single) }
+        }.take(MAX_LINKS_PER_BATCH)
+        if (urls.isEmpty()) return
+
+        val prefillInfo = mutableMapOf<String, MediaInfo>()
+        if (urls.size == 1 && st.info != null) {
+            val validTitle = st.info.title.takeIf { it.isNotBlank() && !it.startsWith("http", ignoreCase = true) }
+            if (validTitle != null || st.info.thumbnail != null) {
+                prefillInfo[LinkDetector.normalizeUrl(urls.first())] = st.info
+            }
+        }
+
+        val items = if (st.applySelectedFormatToAll || urls.size == 1) {
+            urls.map { it to st.opts }
+        } else {
+            urls.map { link ->
+                val detected = LinkDetector.detect(link)
+                link to st.opts.copy(kind = detected)
+            }
+        }
+
+        // Clear the link bar so the user can immediately paste the next batch of up to 10 links.
+        edit {
+            copy(
+                url = "",
+                parsedUrls = emptyList(),
+                info = null,
+                fetching = false,
+                batchNotice = "",
+                autoDownloadCountdownSec = 0
+            )
+        }
+        enqueueDownloads(ctx, items, prefillInfo)
+    }
+
+    fun downloadAllAs(kind: Kind) {
+        val ctx = app ?: return
+        val st = ui.value
+        val urls = st.parsedUrls.ifEmpty { return }
+        enqueueDownloads(ctx, urls.map { it to st.opts.copy(kind = kind) })
+    }
+
+    fun enqueueDownloads(
+        ctx: Context,
+        items: List<Pair<String, Options>>,
+        prefillInfo: Map<String, MediaInfo> = emptyMap()
+    ) {
+        val a = ctx.applicationContext
+        if (app == null) init(a)
+        if (items.isEmpty()) return
+
+        val newTasks = items.map { (url, opts) ->
+            val norm = LinkDetector.normalizeUrl(url)
+            val cached = prefillInfo[norm]
+            val cachedTitle = cached?.title?.takeIf { it.isNotBlank() && !it.startsWith("http", ignoreCase = true) }.orEmpty()
+            DownloadTask(
+                url = norm,
+                opts = opts,
+                title = cachedTitle,
+                thumbnail = cached?.thumbnail,
+                metadataLoaded = cachedTitle.isNotBlank() && cached?.thumbnail != null,
+                statusText = "Queued…"
+            )
+        }
+
+        edit {
+            val updated = activeTasks + newTasks
+            val activeCount = updated.count { it.state == TaskStatus.QUEUED || it.state == TaskStatus.DOWNLOADING }
+            copy(
+                activeTasks = updated,
+                busy = true,
+                progress = if (activeCount == 1) 0f else progress,
+                status = if (newTasks.size == 1) "Starting…" else "Queued ${newTasks.size} downloads ($activeCount active)…"
+            )
+        }
+        runCatching { a.startForegroundService(Intent(a, DownloadService::class.java)) }
+
+        newTasks.forEach { task ->
+            if (!task.metadataLoaded) {
+                fetchTaskMetadata(a, task)
+            }
+            launchTask(a, task)
+        }
+    }
+
+    private fun fetchTaskMetadata(ctx: Context, task: DownloadTask) {
         scope.launch {
-            try {
-                val n = Downloader.download(ctx, urlToDl, st.opts, PROC, cookies(ctx)) { p, text ->
-                    edit { copy(progress = p, status = text) }
+            if (!ui.value.ready) {
+                runCatching { readySignal.await() }
+            }
+            if (task.id in taskCancelledIds) return@launch
+            val fetched = runCatching {
+                metadataSemaphore.withPermit {
+                    if (task.id in taskCancelledIds) return@withPermit null
+                    Downloader.info(task.url, cookies(ctx))
                 }
-                val finalStatus = if (n > 0) "Saved $n file(s) to Downloads" else "Nothing was downloaded"
-                edit {
-                    copy(
-                        status = finalStatus,
-                        isDownloadedForCurrentOpts = if (n > 0) true else isDownloadedForCurrentOpts,
-                        hasNewDownloads = if (n > 0 && currentTab != 2) true else hasNewDownloads,
-                        downloadCompletedEvent = if (n > 0) System.currentTimeMillis() else downloadCompletedEvent
+            }.getOrNull()
+
+            val cleanTitle = fetched?.title
+                ?.trim()
+                ?.takeIf { it.isNotBlank() && !it.startsWith("http://", ignoreCase = true) && !it.startsWith("https://", ignoreCase = true) }
+                .orEmpty()
+            updateTask(task.id) { current ->
+                current.copy(
+                    title = cleanTitle.ifBlank { current.title },
+                    thumbnail = fetched?.thumbnail ?: current.thumbnail,
+                    metadataLoaded = true
+                )
+            }
+        }
+    }
+
+    private fun launchTask(ctx: Context, task: DownloadTask) {
+        taskCancelledIds.remove(task.id)
+        val job = scope.launch {
+            if (!ui.value.ready) {
+                updateTask(task.id) { it.copy(statusText = "Waiting for engine…") }
+                runCatching { readySignal.await() }
+            }
+            if (task.id in taskCancelledIds) {
+                updateTask(task.id) { it.copy(state = TaskStatus.CANCELLED, statusText = "Cancelled", progress = -1f) }
+                syncAggregateStatus()
+                return@launch
+            }
+
+            try {
+                downloadSemaphore.withPermit {
+                    if (task.id in taskCancelledIds) {
+                        updateTask(task.id) { it.copy(state = TaskStatus.CANCELLED, statusText = "Cancelled", progress = -1f) }
+                        return@withPermit
+                    }
+
+                    updateTask(task.id) {
+                        it.copy(state = TaskStatus.DOWNLOADING, progress = 0f, statusText = "Starting…")
+                    }
+                    syncAggregateStatus()
+
+                    val n = Downloader.download(ctx, task.url, task.opts, task.procId, cookies(ctx)) { p, text ->
+                        updateTask(task.id) { it.copy(progress = p, statusText = text) }
+                        syncAggregateStatus()
+                    }
+
+                    if (n > 0) {
+                        updateTask(task.id) {
+                            it.copy(
+                                state = TaskStatus.COMPLETED,
+                                progress = 1f,
+                                filesSaved = n,
+                                statusText = "Saved $n file(s)"
+                            )
+                        }
+                        edit {
+                            copy(
+                                isDownloadedForCurrentOpts = if (parsedUrls.size <= 1 && url.contains(task.url)) true else isDownloadedForCurrentOpts,
+                                hasNewDownloads = if (currentTab != 3) true else hasNewDownloads,
+                                downloadCompletedEvent = System.currentTimeMillis()
+                            )
+                        }
+                        refreshDownloads()
+                    } else {
+                        updateTask(task.id) {
+                            it.copy(
+                                state = TaskStatus.FAILED,
+                                progress = -1f,
+                                statusText = "Nothing was downloaded"
+                            )
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                val cancelledNow = task.id in taskCancelledIds || Downloader.isCancelled(task.procId)
+                updateTask(task.id) {
+                    it.copy(
+                        state = if (cancelledNow) TaskStatus.CANCELLED else TaskStatus.FAILED,
+                        progress = -1f,
+                        statusText = if (cancelledNow) "Cancelled" else msg(e)
                     )
                 }
-                refreshDownloads()
-            } catch (e: Exception) {
-                val m = if (Downloader.cancelled) "Cancelled" else "Failed: ${msg(e)}"
-                edit { copy(status = m) }
             } finally {
-                edit { copy(busy = false, progress = -1f) }
+                taskJobs.remove(task.id)
+                syncAggregateStatus()
             }
+        }
+        taskJobs[task.id] = job
+    }
+
+    private fun updateTask(taskId: String, f: (DownloadTask) -> DownloadTask) {
+        edit {
+            copy(activeTasks = activeTasks.map { if (it.id == taskId) f(it) else it })
+        }
+    }
+
+    private fun syncAggregateStatus() {
+        edit {
+            val running = activeTasks.filter { it.state == TaskStatus.DOWNLOADING || it.state == TaskStatus.QUEUED }
+            if (running.isNotEmpty()) {
+                val avgProgress = running.mapNotNull { t -> t.progress.takeIf { it >= 0f } }
+                    .takeIf { it.isNotEmpty() }
+                    ?.average()?.toFloat() ?: -1f
+                val text = if (running.size == 1) {
+                    running.first().statusText
+                } else {
+                    val downloadingNow = running.count { it.state == TaskStatus.DOWNLOADING }
+                    val done = activeTasks.count { it.state == TaskStatus.COMPLETED }
+                    "Downloading $downloadingNow active • ${running.size} left" + (if (done > 0) " • $done done" else "")
+                }
+                copy(busy = true, progress = avgProgress, status = text)
+            } else {
+                val saved = activeTasks.sumOf { if (it.state == TaskStatus.COMPLETED) it.filesSaved else 0 }
+                val failed = activeTasks.count { it.state == TaskStatus.FAILED }
+                val summary = when {
+                    activeTasks.isEmpty() -> status
+                    saved > 0 && failed > 0 -> "Saved $saved file(s), $failed failed"
+                    saved > 0 -> "Saved $saved file(s) to Downloads"
+                    failed > 0 -> "Failed ($failed item(s))"
+                    else -> "Cancelled"
+                }
+                copy(busy = false, progress = -1f, status = summary)
+            }
+        }
+    }
+
+    fun cancelTask(taskId: String) {
+        taskCancelledIds.add(taskId)
+        val task = ui.value.activeTasks.firstOrNull { it.id == taskId } ?: return
+        val anyOtherImageDownloading = ui.value.activeTasks.any {
+            it.id != taskId && it.state == TaskStatus.DOWNLOADING && it.opts.kind == Kind.IMAGE
+        }
+        Downloader.cancel(task.procId, cancelGallery = !anyOtherImageDownloading)
+        taskJobs.remove(taskId)?.cancel()
+        updateTask(taskId) { it.copy(state = TaskStatus.CANCELLED, statusText = "Cancelled", progress = -1f) }
+        syncAggregateStatus()
+    }
+
+    fun cancelAllTasks() {
+        val active = ui.value.activeTasks.filter { it.state == TaskStatus.QUEUED || it.state == TaskStatus.DOWNLOADING }
+        active.forEach { taskCancelledIds.add(it.id) }
+        Downloader.cancelAll(active.map { it.procId })
+        active.forEach { taskJobs.remove(it.id)?.cancel() }
+        edit {
+            copy(
+                activeTasks = activeTasks.map { t ->
+                    if (t.state == TaskStatus.QUEUED || t.state == TaskStatus.DOWNLOADING) {
+                        t.copy(state = TaskStatus.CANCELLED, statusText = "Cancelled", progress = -1f)
+                    } else t
+                }
+            )
+        }
+        syncAggregateStatus()
+    }
+
+    fun retryTask(taskId: String) {
+        val a = app ?: return
+        val task = ui.value.activeTasks.firstOrNull { it.id == taskId } ?: return
+        val retryItem = task.copy(
+            procId = "dl_${UUID.randomUUID().toString().take(8)}",
+            state = TaskStatus.QUEUED,
+            progress = -1f,
+            statusText = "Queued…",
+            filesSaved = 0
+        )
+        updateTask(taskId) { retryItem }
+        edit { copy(busy = true) }
+        runCatching { a.startForegroundService(Intent(a, DownloadService::class.java)) }
+        launchTask(a, retryItem)
+    }
+
+    fun removeTask(taskId: String) {
+        val task = ui.value.activeTasks.firstOrNull { it.id == taskId }
+        if (task != null && (task.state == TaskStatus.QUEUED || task.state == TaskStatus.DOWNLOADING)) {
+            cancelTask(taskId)
+        }
+        edit { copy(activeTasks = activeTasks.filterNot { it.id == taskId }) }
+        syncAggregateStatus()
+    }
+
+    fun clearFinishedTasks() {
+        edit {
+            copy(activeTasks = activeTasks.filter { it.state == TaskStatus.QUEUED || it.state == TaskStatus.DOWNLOADING })
         }
     }
 
@@ -255,7 +781,7 @@ object Manager {
             edit {
                 copy(
                     downloads = list,
-                    hasNewDownloads = if (list.size > downloads.size && currentTab != 2) true else hasNewDownloads
+                    hasNewDownloads = if (list.size > downloads.size && currentTab != 3) true else hasNewDownloads
                 )
             }
         }
@@ -374,7 +900,7 @@ object Manager {
 
     fun cancelClip() = Downloader.cancel(PROC)
 
-    fun cancel() = Downloader.cancel(PROC)
+    fun cancel() = cancelAllTasks()
 
     fun updateEngine() {
         val a = app ?: return
