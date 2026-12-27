@@ -36,7 +36,7 @@ object LinkDetector {
         "instagr.am/reel/"
     )
 
-    private val urlRegex = Regex("""https?://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+    private val urlRegex = Regex("""https?://(?:(?!(?:[,;]\s*)?(?<!=)https?://)[^\s"'<>])+""", RegexOption.IGNORE_CASE)
 
     /** Extracts, normalizes, and deduplicates all HTTP(S) URLs from arbitrary pasted/shared text. */
     fun extractUrls(rawText: String): List<String> {

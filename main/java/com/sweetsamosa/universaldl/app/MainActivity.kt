@@ -419,7 +419,7 @@ fun HomeScreen(s: UiState) {
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "${s.parsedUrls.size} / ${Manager.MAX_LINKS_PER_BATCH} links • Auto-downloading",
+                                text = "${s.parsedUrls.size} / ${Manager.MAX_LINKS_PER_BATCH} links detected",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary,
                                 fontWeight = FontWeight.SemiBold
@@ -767,7 +767,7 @@ fun HomeScreen(s: UiState) {
                             }
                         } else if (activeTaskCount == 0) {
                             Text(
-                                text = "Paste up to ${Manager.MAX_LINKS_PER_BATCH} links above — downloads start automatically",
+                                text = "Paste up to ${Manager.MAX_LINKS_PER_BATCH} links above, pick a format, then tap Download",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center,

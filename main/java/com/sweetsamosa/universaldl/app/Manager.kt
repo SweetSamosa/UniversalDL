@@ -287,7 +287,7 @@ object Manager {
         Kind.IMAGE -> "IMAGE • Original"
     }
 
-    fun setUrl(u: String, fromPasteOrShare: Boolean = false) {
+    fun setUrl(u: String, @Suppress("UNUSED_PARAMETER") fromPasteOrShare: Boolean = false) {
         val rawExtracted = LinkDetector.extractUrls(u)
         val wasTrimmed = rawExtracted.size > MAX_LINKS_PER_BATCH
         val extracted = rawExtracted.take(MAX_LINKS_PER_BATCH)
@@ -311,30 +311,33 @@ object Manager {
 
         if (extracted.size > 1) {
             fetchJob?.cancel()
+            autoDownloadJob?.cancel()
             val displayText = if (wasTrimmed) extracted.joinToString("\n") else u
             edit {
                 copy(
                     url = displayText,
                     parsedUrls = extracted,
                     info = null,
+                    fetching = false,
                     batchNotice = notice,
+                    autoDownloadCountdownSec = 0,
                     isDownloadedForCurrentOpts = false,
-                    status = if (activeTasks.any { it.state == TaskStatus.DOWNLOADING || it.state == TaskStatus.QUEUED }) status else "${extracted.size} / $MAX_LINKS_PER_BATCH links ready"
+                    status = if (activeTasks.any { it.state == TaskStatus.DOWNLOADING || it.state == TaskStatus.QUEUED }) status else "${extracted.size} / $MAX_LINKS_PER_BATCH links detected — tap Download"
                 )
             }
-            scheduleAutoDownload()
             return
         }
 
         val single = extracted.first()
         val detectedKind = LinkDetector.detect(single)
-        val displayUrl = if (u.contains('\n') && !wasTrimmed) u else single
+        autoDownloadJob?.cancel()
         edit {
             copy(
-                url = displayUrl,
+                url = u,
                 parsedUrls = listOf(single),
                 info = null,
                 batchNotice = notice,
+                autoDownloadCountdownSec = 0,
                 isDownloadedForCurrentOpts = false,
                 opts = if (applySelectedFormatToAll) opts else opts.copy(kind = detectedKind)
             )
@@ -348,20 +351,12 @@ object Manager {
             edit {
                 if (parsedUrls.size == 1 && parsedUrls.first() == single) {
                     copy(
-                        url = if (url.contains('\n')) url else resolved,
                         parsedUrls = listOf(resolved),
                         opts = if (applySelectedFormatToAll) opts else opts.copy(kind = newKind)
                     )
                 } else this
             }
             fetchInternal(resolved)
-        }
-
-        val looksComplete = fromPasteOrShare ||
-            LinkDetector.detectOutsideMediaKind(single) != null ||
-            single.substringAfter("://").contains('/')
-        if (looksComplete) {
-            scheduleAutoDownload()
         }
     }
 
@@ -386,20 +381,14 @@ object Manager {
     }
 
     fun setOpts(o: Options) {
-        edit { copy(opts = o, applySelectedFormatToAll = true, isDownloadedForCurrentOpts = false) }
-        if (ui.value.parsedUrls.isNotEmpty()) {
-            scheduleAutoDownload()
-        }
+        edit { copy(opts = o, applySelectedFormatToAll = true, isDownloadedForCurrentOpts = false, autoDownloadCountdownSec = 0) }
     }
 
     fun useAutoFormat() {
-        edit { copy(applySelectedFormatToAll = false) }
+        edit { copy(applySelectedFormatToAll = false, autoDownloadCountdownSec = 0) }
         if (ui.value.parsedUrls.size == 1) {
             val detected = LinkDetector.detect(ui.value.parsedUrls.first())
             edit { copy(opts = opts.copy(kind = detected)) }
-        }
-        if (ui.value.parsedUrls.isNotEmpty()) {
-            scheduleAutoDownload()
         }
     }
 
@@ -411,26 +400,6 @@ object Manager {
                 autoDownloadCountdownSec = 0,
                 status = if (hasRunning) status else "${parsedUrls.size} link(s) paused — tap Download when ready"
             )
-        }
-    }
-
-    private fun scheduleAutoDownload() {
-        autoDownloadJob?.cancel()
-        val count = ui.value.parsedUrls.size
-        if (count == 0) {
-            edit { copy(autoDownloadCountdownSec = 0) }
-            return
-        }
-        autoDownloadJob = scope.launch {
-            for (sec in 2 downTo 1) {
-                if (ui.value.parsedUrls.isEmpty()) return@launch
-                edit { copy(autoDownloadCountdownSec = sec) }
-                delay(1000)
-            }
-            edit { copy(autoDownloadCountdownSec = 0) }
-            if (ui.value.parsedUrls.isNotEmpty()) {
-                download()
-            }
         }
     }
 
@@ -513,14 +482,10 @@ object Manager {
             }
         }
 
-        // Clear the link bar so the user can immediately paste the next batch of up to 10 links.
+        // Keep pasted links in the box until the user clears or replaces them.
         edit {
             copy(
-                url = "",
-                parsedUrls = emptyList(),
-                info = null,
                 fetching = false,
-                batchNotice = "",
                 autoDownloadCountdownSec = 0
             )
         }
