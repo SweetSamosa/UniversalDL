@@ -743,49 +743,45 @@ fun HomeScreen(s: UiState) {
                             Text("Cancel")
                         }
                     }
-                } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                } else if (s.busy || activeTaskCount > 0) {
+                    OutlinedButton(
+                        onClick = Manager::cancelAllTasks,
+                        modifier = Modifier.fillMaxWidth().height(50.dp),
+                        shape = RoundedCornerShape(14.dp)
                     ) {
-                        if (linkCount > 0) {
-                            Button(
-                                onClick = Manager::download,
-                                enabled = s.ready,
-                                modifier = Modifier.weight(1f).height(50.dp),
-                                shape = RoundedCornerShape(14.dp)
-                            ) {
-                                Icon(Icons.Filled.Download, contentDescription = null)
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = if (linkCount > 1) "Download All ($linkCount)" else "Download ${o.kind.name}",
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        } else if (activeTaskCount == 0) {
+                        Icon(Icons.Filled.Stop, contentDescription = "Cancel")
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (activeTaskCount > 1) "Cancel All" else "Cancel",
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                } else {
+                    if (linkCount > 0) {
+                        Button(
+                            onClick = Manager::download,
+                            enabled = s.ready,
+                            modifier = Modifier.fillMaxWidth().height(50.dp),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Icon(Icons.Filled.Download, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
                             Text(
-                                text = "Paste up to ${Manager.MAX_LINKS_PER_BATCH} links above, pick a format, then tap Download",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.fillMaxWidth()
+                                text = if (linkCount > 1) "Download All ($linkCount)" else "Download ${o.kind.name}",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-
-                        if (s.busy || activeTaskCount > 0) {
-                            OutlinedButton(
-                                onClick = Manager::cancelAllTasks,
-                                modifier = (if (linkCount == 0) Modifier.fillMaxWidth() else Modifier).height(50.dp),
-                                shape = RoundedCornerShape(14.dp)
-                            ) {
-                                Icon(Icons.Filled.Stop, contentDescription = "Cancel all")
-                                Spacer(Modifier.width(4.dp))
-                                Text(if (activeTaskCount > 1) "Stop All" else "Cancel")
-                            }
-                        }
+                    } else {
+                        Text(
+                            text = "Paste up to ${Manager.MAX_LINKS_PER_BATCH} links above, pick a format, then tap Download",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
                 }
             }
