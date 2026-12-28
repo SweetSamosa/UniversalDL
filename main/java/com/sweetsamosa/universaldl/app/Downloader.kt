@@ -14,6 +14,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 
 enum class Kind { VIDEO, AUDIO, GIF, IMAGE }
 
@@ -37,6 +38,9 @@ data class MediaInfo(
 object Downloader {
     @Volatile var cancelled = false
         private set
+    private val cancelledProcs = ConcurrentHashMap.newKeySet<String>()
+
+    fun isCancelled(procId: String): Boolean = cancelled || procId in cancelledProcs
 
     private val imageExt = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "avif")
     private val skipExt = setOf("part", "ytdl", "tmp", "lrc", "vtt", "srt", "ass", "json")
@@ -176,7 +180,7 @@ object Downloader {
             .sortedDescending()
 
         return MediaInfo(
-            title = i.title ?: normUrl,
+            title = i.title?.trim().orEmpty(),
             uploader = i.uploader ?: "",
             thumbnail = i.thumbnail,
             seconds = i.duration,
@@ -194,11 +198,12 @@ object Downloader {
         onProgress: (Float, String) -> Unit,
     ): Int {
         cancelled = false
+        cancelledProcs.remove(procId)
         val normUrl = LinkDetector.resolveRedirects(url)
-        val tmp = File(ctx.cacheDir, "dl/${System.nanoTime()}").apply { mkdirs() }
+        val tmp = File(ctx.cacheDir, "dl/${procId}_${System.nanoTime()}").apply { mkdirs() }
         try {
             val imgExt = directImageExt(normUrl)
-            if (o.kind == Kind.IMAGE && imgExt != null) {
+            if ((o.kind == Kind.IMAGE || (o.kind == Kind.GIF && imgExt == "gif")) && imgExt != null) {
                 fetchDirect(normUrl, imgExt, tmp)
             } else if (LinkDetector.isInstagramUrl(normUrl)) {
                 onProgress(-1f, "Fetching Instagram media…")
@@ -217,7 +222,7 @@ object Downloader {
                 var err: Exception? = null
                 val n = try { gallery(ctx, normUrl, tmp, cookies, onProgress) } catch (e: Exception) { err = e; 0 }
                 if (n <= 0) {
-                    if (cancelled) throw IllegalStateException("Cancelled")
+                    if (isCancelled(procId)) throw IllegalStateException("Cancelled")
                     try {
                         ytdlp(ctx, normUrl, o, tmp, procId, cookies, onProgress)
                     } catch (e: Exception) {
@@ -256,14 +261,14 @@ object Downloader {
                 var err: Exception? = null
                 val n = try { gallery(ctx, normUrl, tmp, cookies, onProgress) } catch (e: Exception) { err = e; 0 }
                 if (n <= 0) {
-                    if (cancelled) throw IllegalStateException("Cancelled")
+                    if (isCancelled(procId)) throw IllegalStateException("Cancelled")
                     try { ytdlp(ctx, normUrl, o, tmp, procId, cookies, onProgress) } catch (e: Exception) { throw e }
                 }
             } else {
                 try {
                     ytdlp(ctx, normUrl, o, tmp, procId, cookies, onProgress)
                 } catch (e: Exception) {
-                    if (cancelled) throw e
+                    if (isCancelled(procId)) throw e
                     if (LinkDetector.isFacebookUrl(normUrl)) {
                         onProgress(-1f, "yt-dlp couldn't parse Facebook page, trying direct extraction…")
                         val nFb = runCatching { fetchFacebookVideo(normUrl, tmp) }.getOrDefault(0)
@@ -1154,7 +1159,7 @@ object Downloader {
         try {
             runWithClient(null)
         } catch (e: Exception) {
-            if (cancelled) throw e
+            if (isCancelled(procId)) throw e
             if (isBotCheckError(e)) {
                 runWithClient("android,mweb,ios")
             } else {
@@ -1207,10 +1212,21 @@ object Downloader {
         return (value * multiplier).toLong()
     }
 
-    fun cancel(procId: String) {
-        cancelled = true
+    fun cancel(procId: String, cancelGallery: Boolean = true) {
+        cancelledProcs.add(procId)
         runCatching { YoutubeDL.getInstance().destroyProcessById(procId) }
-        Gallery.cancel() // takes effect between files
+        if (cancelGallery) {
+            Gallery.cancel() // takes effect between files
+        }
+    }
+
+    fun cancelAll(procIds: Collection<String>) {
+        cancelled = true
+        cancelledProcs.addAll(procIds)
+        procIds.forEach { procId ->
+            runCatching { YoutubeDL.getInstance().destroyProcessById(procId) }
+        }
+        Gallery.cancel()
     }
 
     /** Sites change often; updating yt-dlp is the usual fix when a link stops working. */

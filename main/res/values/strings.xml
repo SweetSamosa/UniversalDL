@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="outside_dl_accessibility_desc">Detects when you copy a link in another app so Universal DL can offer a quick download button for YouTube, video, audio, GIF, or image links only. Plain text is ignored and nothing is collected.</string>
+</resources>

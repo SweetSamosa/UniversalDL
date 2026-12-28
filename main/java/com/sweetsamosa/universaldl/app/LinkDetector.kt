@@ -4,29 +4,59 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 object LinkDetector {
-    private val imageExtensions = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "tiff", "svg")
+    private val gifExtensions = setOf("gif", "gifv")
+    private val imageExtensions = setOf("jpg", "jpeg", "png", "webp", "bmp", "avif", "tiff", "svg")
     private val audioExtensions = setOf("mp3", "m4a", "opus", "flac", "wav", "aac", "ogg", "m4b")
-    private val videoExtensions = setOf("mp4", "mkv", "webm", "mov", "avi", "m3u8", "mpd", "flv")
+    private val videoExtensions = setOf("mp4", "mkv", "webm", "mov", "avi", "m3u8", "mpd", "flv", "3gp", "ts", "wmv")
+
+    private val gifDomains = listOf(
+        "giphy.com", "media.giphy.com", "tenor.com", "media.tenor.com",
+        "gfycat.com", "redgifs.com"
+    )
 
     private val imageDomains = listOf(
-        "pinterest.com", "pin.it", "imgur.com", "artstation.com", "unsplash.com",
-        "flickr.com", "deviantart.com", "500px.com", "pixiv.net", "twimg.com",
-        "i.redd.it", "instagram.com/p/", "instagr.am/p/",
+        "pinterest.com", "pin.it", "i.pinimg.com", "imgur.com", "artstation.com", "unsplash.com",
+        "flickr.com", "deviantart.com", "500px.com", "pixiv.net", "twimg.com", "pbs.twimg.com",
+        "i.redd.it", "instagram.com/p/", "instagram.com/share/p/", "instagr.am/p/",
         "facebook.com/photo", "facebook.com/photos"
     )
 
     private val audioDomains = listOf(
-        "gaana.com", "jiosaavn.com", "saavn.com", "wynk.in", "hungama.com",
-        "soundcloud.com", "bandcamp.com", "mixcloud.com", "audiomack.com", "spotify.com"
+        "music.youtube.com", "gaana.com", "gaana.page.link", "jiosaavn.com", "saavn.com",
+        "wynk.in", "hungama.com", "soundcloud.com", "bandcamp.com", "mixcloud.com",
+        "audiomack.com", "spotify.com"
     )
 
     private val videoDomains = listOf(
-        "youtube.com", "youtu.be", "tiktok.com", "v.redd.it", "facebook.com/watch",
-        "facebook.com/reel", "facebook.com/videos", "facebook.com",
-        "fb.watch", "vimeo.com", "twitch.tv", "dailymotion.com", "x.com/i/status",
-        "twitter.com/i/status", "instagram.com/reel/", "instagram.com/reels/",
-        "instagram.com/tv/", "instagr.am/reel/"
+        "youtube.com", "youtube-nocookie.com", "youtu.be", "tiktok.com", "v.redd.it",
+        "facebook.com/watch", "facebook.com/reel", "facebook.com/videos", "facebook.com",
+        "fb.watch", "fb.me", "vimeo.com", "twitch.tv", "dailymotion.com", "video.twimg.com",
+        "x.com/i/status", "twitter.com/i/status", "instagram.com/reel/", "instagram.com/reels/",
+        "instagram.com/share/reel/", "instagram.com/share/r/", "instagram.com/tv/",
+        "instagr.am/reel/"
     )
+
+    private val urlRegex = Regex("""https?://(?:(?!(?:[,;]\s*)?(?<!=)https?://)[^\s"'<>])+""", RegexOption.IGNORE_CASE)
+
+    /** Extracts, normalizes, and deduplicates all HTTP(S) URLs from arbitrary pasted/shared text. */
+    fun extractUrls(rawText: String): List<String> {
+        if (rawText.isBlank()) return emptyList()
+        val seen = LinkedHashSet<String>()
+        for (match in urlRegex.findAll(rawText)) {
+            val normalized = normalizeUrl(match.value)
+            if (normalized.startsWith("http://", ignoreCase = true) ||
+                normalized.startsWith("https://", ignoreCase = true)
+            ) {
+                seen.add(normalized)
+            }
+        }
+        return seen.toList()
+    }
+
+    fun isYouTubeUrl(url: String): Boolean {
+        val clean = normalizeUrl(url).lowercase()
+        return clean.contains("youtube.com") || clean.contains("youtu.be")
+    }
 
     fun normalizeUrl(rawUrl: String): String {
         var clean = rawUrl.trim()
@@ -148,18 +178,73 @@ object LinkDetector {
 
     fun detect(url: String): Kind {
         if (url.isBlank()) return Kind.VIDEO
+        return detectOutsideMediaKind(url) ?: Kind.VIDEO
+    }
+
+    /**
+     * Strictly classifies whether [url] is a downloadable YouTube, GIF, image, audio, or video URL.
+     * Returns null for non-media URLs and plain text so outside clipboard monitoring excludes text.
+     */
+    fun detectOutsideMediaKind(url: String): Kind? {
         val clean = normalizeUrl(url).lowercase()
+        if (!clean.startsWith("http://") && !clean.startsWith("https://")) return null
+
+        val host = clean.substringAfter("://").substringBefore('/').substringBefore('?').substringBefore('#')
+        if (host.isBlank() || !host.contains('.')) return null
+
         val path = clean.substringBefore('?').substringBefore('#')
         val ext = path.substringAfterLast('.', "")
 
+        if (ext in gifExtensions) return Kind.GIF
         if (ext in imageExtensions) return Kind.IMAGE
         if (ext in audioExtensions) return Kind.AUDIO
         if (ext in videoExtensions) return Kind.VIDEO
 
-        if (videoDomains.any { clean.contains(it) }) return Kind.VIDEO
+        // Check query parameters for common CDN image/gif/media format hints
+        val query = clean.substringAfter('?', "")
+        if (query.contains("format=gif")) return Kind.GIF
+        if (Regex("""\bformat=(jpg|jpeg|png|webp|avif)\b""").containsMatchIn(query)) return Kind.IMAGE
+
+        if (gifDomains.any { host == it || host.endsWith(".$it") || clean.contains(it) }) return Kind.GIF
         if (audioDomains.any { clean.contains(it) }) return Kind.AUDIO
+        if (videoDomains.any { clean.contains(it) }) return Kind.VIDEO
         if (imageDomains.any { clean.contains(it) }) return Kind.IMAGE
 
-        return Kind.VIDEO
+        return null
+    }
+
+    /**
+     * Extracts downloadable media URLs from clipboard text while strictly excluding plain text
+     * and non-media pages.
+     */
+    fun extractOutsideMediaLinks(rawText: String): List<Pair<String, Kind>> {
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val urls = extractUrls(trimmed)
+        if (urls.isEmpty()) return emptyList()
+
+        // Exclude long prose blocks (only allow pure URL lists or short share snippets with URLs)
+        val nonUrlRemainder = urlRegex.replace(trimmed, "").trim()
+        val allLinesAreUrlsOrEmpty = trimmed.lines().all { line ->
+            val l = line.trim()
+            l.isEmpty() || urlRegex.matches(l)
+        }
+        if (!allLinesAreUrlsOrEmpty && nonUrlRemainder.length > 180) {
+            return emptyList()
+        }
+
+        return urls.mapNotNull { url ->
+            detectOutsideMediaKind(url)?.let { kind -> url to kind }
+        }
+    }
+
+    fun displayLabel(url: String, kind: Kind): String {
+        return when {
+            isYouTubeUrl(url) -> if (kind == Kind.AUDIO) "YouTube Music" else "YouTube"
+            kind == Kind.GIF -> "GIF"
+            kind == Kind.IMAGE -> "Image"
+            kind == Kind.AUDIO -> "Audio"
+            else -> "Video"
+        }
     }
 }
